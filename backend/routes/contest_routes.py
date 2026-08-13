@@ -2,13 +2,14 @@ from datetime import datetime
 from typing import List
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from pagination import PaginationParams
 
 from auth import get_current_user, require_admin
+from services.leaderboard import LeaderboardService
 from database import get_db
 from models import Contest, ContestParticipation, ContestProblem, ContestSubmission, TestCase, User
 from schemas import (
@@ -308,6 +309,7 @@ def submit_code(
     contest_id: int,
     problem_id: int,
     payload: ContestSubmissionCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -353,6 +355,9 @@ def submit_code(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to persist contest submission: {exc.__class__.__name__}",
         ) from exc
+    
+    background_tasks.add_task(LeaderboardService.update_user_xp, current_user.id, db)
+
     return submission
 
 
@@ -364,6 +369,7 @@ def submit_code(
 def submit_code_legacy_path(
     contest_id: int,
     payload: ContestSubmissionDirectCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -408,8 +414,11 @@ def submit_code_legacy_path(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to persist contest submission: {exc.__class__.__name__}",
+            detail=f"Failed to persist legacy contest submission: {exc.__class__.__name__}",
         ) from exc
+    
+    background_tasks.add_task(LeaderboardService.update_user_xp, current_user.id, db)
+
     return submission
 
 
@@ -499,6 +508,7 @@ def list_contest_submissions(contest_id: int, db: Session = Depends(get_db)):
 @router.post("/{contest_id}/join", response_model=ContestParticipationOut, status_code=status.HTTP_201_CREATED)
 def join_contest(
     contest_id: int,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -524,6 +534,9 @@ def join_contest(
     db.add(participation)
     db.commit()
     db.refresh(participation)
+
+    background_tasks.add_task(LeaderboardService.update_user_xp, current_user.id, db)
+
     return participation
 
 

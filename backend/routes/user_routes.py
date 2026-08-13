@@ -3,7 +3,7 @@ import base64
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status, BackgroundTasks
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -11,6 +11,7 @@ from auth import get_current_user
 from database import get_db
 from models import ContestParticipation, ContestSubmission, QuizSubmission, User, Follow, Contest, Hackathon, Message
 from schemas import AddXPRequest, LeaderboardEntryOut, MessageResponse, UserOut, UserProfileUpdate, UserStatsOut, FollowOut, SearchResult
+from services.leaderboard import LeaderboardService
 from typing import List
 
 router = APIRouter()
@@ -180,7 +181,16 @@ def _badge_for_points(points: int) -> str:
 
 
 @router.get("/leaderboard", response_model=List[LeaderboardEntryOut])
-def get_leaderboard(limit: int = Query(50, ge=1, le=50), db: Session = Depends(get_db)):
+def get_leaderboard(
+    background_tasks: BackgroundTasks,
+    limit: int = Query(50, ge=1, le=50), 
+    db: Session = Depends(get_db)
+):
+    cached_leaderboard = LeaderboardService.get_top_users(limit)
+    if cached_leaderboard:
+        return cached_leaderboard
+
+    # Fallback to DB computation if Redis is empty
     quiz_stats = (
         db.query(
             QuizSubmission.user_id.label("user_id"),
@@ -263,6 +273,9 @@ def get_leaderboard(limit: int = Query(50, ge=1, le=50), db: Session = Depends(g
                 rank=index,
             )
         )
+
+        # Re-seed redis for these top users asynchronously
+        background_tasks.add_task(LeaderboardService.update_user_xp, row.id, db)
 
     return leaderboard
 
@@ -380,6 +393,26 @@ def get_user_by_id(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found."
         )
+    return user
+
+
+@router.post("/{user_id}/xp", response_model=UserOut)
+def add_xp(
+    user_id: int, 
+    xp_data: AddXPRequest, 
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
+        )
+    user.extra_xp = (user.extra_xp or 0) + xp_data.points
+    db.commit()
+    db.refresh(user)
+
+    background_tasks.add_task(LeaderboardService.update_user_xp, user_id, db)
     return user
 
 

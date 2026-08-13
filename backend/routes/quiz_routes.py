@@ -6,12 +6,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
 from sqlalchemy.orm import Session
 
 from pagination import PaginationParams
 
 from auth import get_current_user, require_admin
+from services.leaderboard import LeaderboardService
 from database import get_db
 from models import Question, QuizSubmission, Test, User
 from schemas import (
@@ -173,6 +174,7 @@ def get_test_questions(test_id: int, db: Session = Depends(get_db)):
 def submit_test_answers(
     test_id: int,
     payload: QuizSubmissionRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -227,6 +229,8 @@ def submit_test_answers(
     )
     db.add(submission)
     db.commit()
+
+    background_tasks.add_task(LeaderboardService.update_user_xp, current_user.id, db)
 
     return QuizSubmissionResponse(score=score, total=len(questions), review=review)
 
