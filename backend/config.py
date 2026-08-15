@@ -71,3 +71,6 @@ AUTH_TRUSTED_PROXY_HOPS = _positive_int_env(
     "AUTH_TRUSTED_PROXY_HOPS",
     "1",
 )
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+COMPILER_TIMEOUT_SECONDS = _positive_int_env("COMPILER_TIMEOUT_SECONDS", "10")

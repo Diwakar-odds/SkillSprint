@@ -6,7 +6,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
+import redis
+from redis_cache import get_redis_client
+from services.leaderboard import calculate_and_cache_user_stats
 from sqlalchemy.orm import Session
 
 from pagination import PaginationParams
@@ -173,8 +176,10 @@ def get_test_questions(test_id: int, db: Session = Depends(get_db)):
 def submit_test_answers(
     test_id: int,
     payload: QuizSubmissionRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    redis_client: redis.Redis = Depends(get_redis_client),
 ):
     test = db.query(Test).filter(Test.id == test_id).first()
     if not test:
@@ -227,6 +232,8 @@ def submit_test_answers(
     )
     db.add(submission)
     db.commit()
+
+    background_tasks.add_task(calculate_and_cache_user_stats, current_user.id, db, redis_client)
 
     return QuizSubmissionResponse(score=score, total=len(questions), review=review)
 

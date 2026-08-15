@@ -12,6 +12,10 @@ from database import get_db
 from models import ContestParticipation, ContestSubmission, QuizSubmission, User, Follow, Contest, Hackathon, Message
 from schemas import AddXPRequest, LeaderboardEntryOut, MessageResponse, UserOut, UserProfileUpdate, UserStatsOut, FollowOut, SearchResult
 from typing import List
+from fastapi import BackgroundTasks
+import redis
+from redis_cache import get_redis_client
+from services.leaderboard import backfill_leaderboard, calculate_and_cache_user_stats
 
 router = APIRouter()
 
@@ -151,19 +155,23 @@ def get_my_stats(db: Session = Depends(get_db), current_user: User = Depends(get
     )
 
 
-@router.post("/me/add-xp", response_model=UserOut)
-def add_my_xp(
+@router.post("/me/extra-xp", response_model=UserOut, summary="Admin endpoint to award extra XP")
+def award_xp(
     payload: AddXPRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    redis_client: redis.Redis = Depends(get_redis_client),
 ):
-    """Award extra XP to the logged-in user (from Practice or Quiz)."""
+    """(Simulation) Allow any user to add extra XP to themselves for testing."""
     if payload.xp < 1:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="XP must be a positive integer")
     current_user.extra_xp = (current_user.extra_xp or 0) + payload.xp
-    db.add(current_user)
     db.commit()
     db.refresh(current_user)
+    
+    background_tasks.add_task(calculate_and_cache_user_stats, current_user.id, db, redis_client)
+    
     return current_user
 
 
@@ -180,90 +188,33 @@ def _badge_for_points(points: int) -> str:
 
 
 @router.get("/leaderboard", response_model=List[LeaderboardEntryOut])
-def get_leaderboard(limit: int = Query(50, ge=1, le=50), db: Session = Depends(get_db)):
-    quiz_stats = (
-        db.query(
-            QuizSubmission.user_id.label("user_id"),
-            func.count(QuizSubmission.id).label("quiz_attempts"),
-            func.coalesce(func.sum(QuizSubmission.score), 0).label("quiz_score"),
-        )
-        .group_by(QuizSubmission.user_id)
-        .subquery()
-    )
+def get_leaderboard(
+    limit: int = Query(50, ge=1, le=50),
+    db: Session = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis_client)
+):
+    if redis_client.zcard("leaderboard") == 0:
+        backfill_leaderboard(db, redis_client)
 
-    contest_stats = (
-        db.query(
-            ContestSubmission.user_id.label("user_id"),
-            func.count(ContestSubmission.id).label("contest_submissions"),
-        )
-        .group_by(ContestSubmission.user_id)
-        .subquery()
-    )
+    user_ids = redis_client.zrevrange("leaderboard", 0, limit - 1)
+    if not user_ids:
+        return []
 
-    participation_stats = (
-        db.query(
-            ContestParticipation.user_id.label("user_id"),
-            func.count(ContestParticipation.id).label("contests_joined"),
-        )
-        .group_by(ContestParticipation.user_id)
-        .subquery()
-    )
-
-    total_points = (
-        func.coalesce(quiz_stats.c.quiz_score, 0) * 10
-        + func.coalesce(quiz_stats.c.quiz_attempts, 0) * 5
-        + func.coalesce(participation_stats.c.contests_joined, 0) * 15
-        + func.coalesce(contest_stats.c.contest_submissions, 0) * 20
-        + func.coalesce(User.extra_xp, 0)
-    )
-
-    rows = (
-        db.query(
-            User.id.label("id"),
-            User.name.label("name"),
-            User.avatar_url.label("avatar_url"),
-            User.branch.label("branch"),
-            User.year.label("year"),
-            User.domain.label("domain"),
-            User.subject.label("subject"),
-            User.extra_xp.label("extra_xp"),
-            func.coalesce(quiz_stats.c.quiz_attempts, 0).label("quiz_attempts"),
-            func.coalesce(quiz_stats.c.quiz_score, 0).label("quiz_score"),
-            func.coalesce(participation_stats.c.contests_joined, 0).label("contests_joined"),
-            func.coalesce(contest_stats.c.contest_submissions, 0).label("contest_submissions"),
-            total_points.label("total_points"),
-        )
-        .outerjoin(quiz_stats, quiz_stats.c.user_id == User.id)
-        .outerjoin(contest_stats, contest_stats.c.user_id == User.id)
-        .outerjoin(participation_stats, participation_stats.c.user_id == User.id)
-        .filter(total_points > 0)
-        .order_by(total_points.desc(), User.name.asc())
-        .limit(limit)
-        .all()
-    )
-
+    pipeline = redis_client.pipeline()
+    for uid in user_ids:
+        pipeline.get(f"user_stats:{uid}")
+    
+    results = pipeline.execute()
+    
     leaderboard = []
-    for index, row in enumerate(rows, start=1):
-        points = int(row.total_points or 0)
-        leaderboard.append(
-            LeaderboardEntryOut(
-                id=row.id,
-                name=row.name,
-                avatar_url=row.avatar_url,
-                branch=row.branch,
-                year=row.year,
-                domain=row.domain,
-                subject=row.subject,
-                quiz_attempts=int(row.quiz_attempts or 0),
-                quiz_score=int(row.quiz_score or 0),
-                contests_joined=int(row.contests_joined or 0),
-                contest_submissions=int(row.contest_submissions or 0),
-                total_points=points,
-                badge=_badge_for_points(points),
-                rank=index,
-            )
-        )
-
+    for index, raw_data in enumerate(results, start=1):
+        if raw_data:
+            import json
+            data = json.loads(raw_data)
+            data["rank"] = index
+            data["badge"] = _badge_for_points(data["total_points"])
+            leaderboard.append(LeaderboardEntryOut(**data))
+    
     return leaderboard
 
 
